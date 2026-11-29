@@ -24,7 +24,7 @@ const {
   VERIFIED_CHANNELS = "",
   YOUTUBE_CLIENT_ID = "",
   YOUTUBE_CLIENT_SECRET = "",
-  YOUTUBE_REDIRECT_URI = "",
+  YOUTUBE_REDIRECT_URI = "https://ndiviai-telegram-bot.onrender.com/oauth2callback",
   PORT = 3000,
 } = process.env;
 
@@ -68,7 +68,6 @@ const db = admin.firestore();
 const verifiedChannelsCol = db.collection("verified_channels");
 const userUsageCol = db.collection("user_usage");
 
-// Ortam değişkeninden gelen onaylı kanal ID'leri
 const envVerifiedChannels = new Set(
   VERIFIED_CHANNELS.split(",")
     .map((id) => id.trim())
@@ -78,20 +77,21 @@ const envVerifiedChannels = new Set(
 // 3. Gemini AI Başlatma (NdiviAI)
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
-// İsteğe bağlı YouTube OAuth istemcisi
-const oauth2Client =
-  YOUTUBE_CLIENT_ID && YOUTUBE_CLIENT_SECRET
-    ? new google.auth.OAuth2(
-        YOUTUBE_CLIENT_ID,
-        YOUTUBE_CLIENT_SECRET,
-        YOUTUBE_REDIRECT_URI || undefined
-      )
-    : null;
+// 4. YouTube OAuth 2.0 İstemcisi
+function createOAuthClient() {
+  if (!YOUTUBE_CLIENT_ID || !YOUTUBE_CLIENT_SECRET) return null;
+  return new google.auth.OAuth2(
+    YOUTUBE_CLIENT_ID,
+    YOUTUBE_CLIENT_SECRET,
+    YOUTUBE_REDIRECT_URI
+  );
+}
 
-// 4. Telegram Bot Başlatma
+const baseOAuthClient = createOAuthClient();
+
+// 5. Telegram Bot Başlatma
 const bot = new Telegraf(BOT_TOKEN);
 
-// Kullanıcı kullanım kaydını Firestore'dan getir veya oluştur
 async function getOrCreateUserUsage(userId) {
   const docId = String(userId);
   const docRef = userUsageCol.doc(docId);
@@ -103,6 +103,7 @@ async function getOrCreateUserUsage(userId) {
       projectId: firebaseConfig.projectId,
       step: "AWAITING_CHANNEL_VERIFY",
       activeChannelId: null,
+      activeChannelTitle: null,
       commentsSent: 0,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
@@ -124,7 +125,6 @@ async function updateUserUsage(userId, patch) {
   );
 }
 
-// Kanal doğrulama kontrolü
 async function verifyChannelOwnership(channelId, telegramUserId) {
   const cleanId = channelId.trim();
   if (!cleanId) return false;
@@ -149,7 +149,6 @@ async function verifyChannelOwnership(channelId, telegramUserId) {
   return false;
 }
 
-// NdiviAI ile yorum üretimi
 async function generateNdiviComment(topicOrVideo, commentNumber) {
   const response = await ai.models.generateContent({
     model: "gemini-2.5-flash",
@@ -164,7 +163,6 @@ async function generateNdiviComment(topicOrVideo, commentNumber) {
   return response.text?.trim() || "İçerik gayet anlaşılır ve keyifli olmuş.";
 }
 
-// /start komutu
 bot.start(async (ctx) => {
   const userId = ctx.from.id;
   await updateUserUsage(userId, {
@@ -172,29 +170,29 @@ bot.start(async (ctx) => {
     activeChannelId: null,
   });
 
-  const oauthInfo = oauth2Client
-    ? "\nOAuth bağlantısı aktif (/auth komutu ile yetkilendirme linki alabilirsin)."
+  const oauthHint = baseOAuthClient
+    ? "\n• YouTube hesabınla doğrudan doğrulamak için: /auth"
     : "";
 
   await ctx.reply(
     "Selam! Ben NdiviAI.\n\n" +
       "İşleme başlamadan önce kanal doğrulaması yapmalıyız.\n" +
-      "Lütfen doğrulamak istediğin Kanal ID'sini gönder (örnek: UCxxxxxxxxxxxxxxxxxxxxxx)." +
-      oauthInfo
+      "• Onaylı Kanal ID yazabilirsin (örnek: UCxxxxxxxxxxxxxxxxxxxxxx)" +
+      oauthHint
   );
 });
 
-// /verify komutu
 bot.command("verify", async (ctx) => {
   const userId = ctx.from.id;
   await updateUserUsage(userId, {
     step: "AWAITING_CHANNEL_VERIFY",
   });
 
-  await ctx.reply("Doğrulamak istediğin YouTube Kanal ID'sini yaz:");
+  await ctx.reply(
+    "Doğrulamak istediğin YouTube Kanal ID'sini yaz veya /auth komutunu kullan."
+  );
 });
 
-// /status komutu
 bot.command("status", async (ctx) => {
   const usage = await getOrCreateUserUsage(ctx.from.id);
   const remaining = Math.max(0, MAX_COMMENTS - (usage.commentsSent || 0));
@@ -202,34 +200,33 @@ bot.command("status", async (ctx) => {
   await ctx.reply(
     `📊 NdiviAI Durum Bilgisi:\n` +
       `• Aşama: ${usage.step}\n` +
-      `• Aktif Kanal: ${usage.activeChannelId || "Doğrulanmadı"}\n` +
+      `• Aktif Kanal: ${usage.activeChannelTitle ? `${usage.activeChannelTitle} (${usage.activeChannelId})` : usage.activeChannelId || "Doğrulanmadı"}\n` +
       `• Kullanılan Yorum: ${usage.commentsSent || 0}/${MAX_COMMENTS}\n` +
       `• Kalan Hak: ${remaining}`
   );
 });
 
-// /reset komutu
 bot.command("reset", async (ctx) => {
   const userId = ctx.from.id;
   await updateUserUsage(userId, {
     step: "AWAITING_CHANNEL_VERIFY",
     activeChannelId: null,
+    activeChannelTitle: null,
   });
 
   await ctx.reply(
-    "Oturum sıfırlandı. Yeni bir kanal doğrulamak için Kanal ID gönderebilirsin."
+    "Oturum sıfırlandı. Yeni bir kanal doğrulamak için /auth yapabilir veya Kanal ID gönderebilirsin."
   );
 });
 
-// /auth komutu
 bot.command("auth", async (ctx) => {
-  if (!oauth2Client) {
+  if (!baseOAuthClient) {
     return ctx.reply(
-      "YouTube OAuth değişkenleri henüz eklenmemiş. Kanal ID ile doğrulama adımını kullanabilirsin."
+      "YouTube OAuth değişkenleri (YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET) henüz eklenmemiş."
     );
   }
 
-  const authUrl = oauth2Client.generateAuthUrl({
+  const authUrl = baseOAuthClient.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
     scope: ["https://www.googleapis.com/auth/youtube.force-ssl"],
@@ -237,11 +234,10 @@ bot.command("auth", async (ctx) => {
   });
 
   await ctx.reply(
-    `YouTube kanal sahipliği doğrulaması için şu bağlantıyı aç:\n${authUrl}`
+    `YouTube kanal sahipliğini doğrulamak için şu bağlantıyı aç ve Google hesabınla izin ver:\n${authUrl}`
   );
 });
 
-// Metin mesajları akışı
 bot.on("text", async (ctx) => {
   const userId = ctx.from.id;
   const text = ctx.message.text.trim();
@@ -249,14 +245,13 @@ bot.on("text", async (ctx) => {
 
   const usage = await getOrCreateUserUsage(userId);
 
-  // 1. ADIM: Kanal Doğrulama
   if (usage.step === "AWAITING_CHANNEL_VERIFY") {
     const isValid = await verifyChannelOwnership(text, userId);
 
     if (!isValid) {
       return ctx.reply(
         `❌ "${text}" kanalı doğrulanamadı.\n` +
-          "Kanalın sana ait olduğunu doğrulamak için onaylı kanal ID'sini gir veya /auth ile yetkilendirme yap."
+          "Kanalın sana ait olduğunu doğrulamak için /auth ile YouTube hesabını bağla veya onaylı Kanal ID gir."
       );
     }
 
@@ -273,14 +268,12 @@ bot.on("text", async (ctx) => {
     );
   }
 
-  // Kanal doğrulanmadıysa engelle
   if (usage.step !== "READY_TO_COMMENT" || !usage.activeChannelId) {
     return ctx.reply(
-      "⚠️ Önce kanal doğrulaması yapmalısın. /verify komutunu kullanarak Kanal ID gir."
+      "⚠️ Önce kanal doğrulaması yapmalısın. /auth veya /verify komutunu kullan."
     );
   }
 
-  // 2. ADIM: Maksimum 2 Yorum Limiti Kontrolü
   const currentSent = usage.commentsSent || 0;
   if (currentSent >= MAX_COMMENTS) {
     return ctx.reply(
@@ -314,11 +307,94 @@ bot.on("text", async (ctx) => {
   }
 });
 
-// 5. Render için HTTP health-check sunucusu
+// 6. Express Sunucusu (Health Check + OAuth2 Callback)
 const app = express();
+
 app.get("/", (_req, res) => {
   res.status(200).send("NdiviAI Telegram Bot aktif.");
 });
+
+app.get("/oauth2callback", async (req, res) => {
+  const { code, state, error } = req.query;
+
+  if (error) {
+    return res.status(400).send(`Yetkilendirme iptal edildi veya hata oluştu: ${error}`);
+  }
+  if (!code || !state) {
+    return res.status(400).send("Eksik 'code' veya 'state' parametresi.");
+  }
+  if (!baseOAuthClient) {
+    return res.status(500).send("Sunucuda YouTube OAuth istemcisi yapılandırılmamış.");
+  }
+
+  const telegramUserId = String(state);
+
+  try {
+    const client = createOAuthClient();
+    const { tokens } = await client.getToken(String(code));
+    client.setCredentials(tokens);
+
+    const youtube = google.youtube({ version: "v3", auth: client });
+    const channelRes = await youtube.channels.list({
+      part: ["snippet"],
+      mine: true,
+    });
+
+    const channel = channelRes.data.items?.[0];
+    if (!channel?.id) {
+      return res
+        .status(404)
+        .send("Bu Google hesabına bağlı bir YouTube kanalı bulunamadı.");
+    }
+
+    const channelId = channel.id;
+    const channelTitle = channel.snippet?.title || channelId;
+
+    await verifiedChannelsCol.doc(channelId).set(
+      {
+        channelId,
+        channelTitle,
+        ownerTelegramId: telegramUserId,
+        verified: true,
+        method: "youtube_oauth",
+        tokens: {
+          access_token: tokens.access_token || null,
+          refresh_token: tokens.refresh_token || null,
+          scope: tokens.scope || null,
+          token_type: tokens.token_type || null,
+          expiry_date: tokens.expiry_date || null,
+        },
+        verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    await updateUserUsage(telegramUserId, {
+      step: "READY_TO_COMMENT",
+      activeChannelId: channelId,
+      activeChannelTitle: channelTitle,
+    });
+
+    await bot.telegram.sendMessage(
+      telegramUserId,
+      `✅ YouTube kanal sahipliği doğrulandı!\n` +
+        `📺 Kanal: ${channelTitle} (${channelId})\n\n` +
+        `Artık yorum üretmek istediğin video başlığını veya konuyu yazabilirsin (En fazla ${MAX_COMMENTS} yorum hakkın var).`
+    );
+
+    return res
+      .status(200)
+      .send(
+        `Kanal doğrulandı (${channelTitle}). Telegram'a dönüp NdiviAI ile devam edebilirsin.`
+      );
+  } catch (err) {
+    console.error("OAuth2 callback hatası:", err);
+    return res
+      .status(500)
+      .send("YouTube doğrulama sırasında bir hata oluştu. Lütfen tekrar dene.");
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`HTTP sunucusu ${PORT} portunda çalışıyor.`);
 });
