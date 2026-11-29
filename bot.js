@@ -6,6 +6,16 @@ import { google } from "googleapis";
 
 const MAX_COMMENTS = 2;
 
+// Firebase Web Yapılandırması (ndiviai-bot)
+const firebaseConfig = {
+  apiKey: "AIzaSyBQ-RhtWFKdwoSPqmMUopDWS7HlepA-Gd4",
+  authDomain: "ndiviai-bot.firebaseapp.com",
+  projectId: "ndiviai-bot",
+  storageBucket: "ndiviai-bot.firebasestorage.app",
+  messagingSenderId: "506176019792",
+  appId: "1:506176019792:web:8c2cc71cfa9b987170a055",
+};
+
 // 1. Ortam Değişkenleri Kontrolü
 const {
   BOT_TOKEN,
@@ -26,24 +36,32 @@ if (!GEMINI_API_KEY) {
   console.error("HATA: GEMINI_API_KEY tanımlı değil.");
   process.exit(1);
 }
-if (!FIREBASE_SERVICE_ACCOUNT) {
-  console.error("HATA: FIREBASE_SERVICE_ACCOUNT tanımlı değil.");
-  process.exit(1);
-}
 
 // 2. Firebase Firestore Başlatma (Kalıcı Veritabanı)
-let serviceAccount;
-try {
-  serviceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT);
-} catch (err) {
-  console.error("HATA: FIREBASE_SERVICE_ACCOUNT geçerli bir JSON değil.", err);
-  process.exit(1);
-}
-
 if (!admin.apps.length) {
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
-  });
+  if (FIREBASE_SERVICE_ACCOUNT) {
+    let serviceAccount;
+    try {
+      serviceAccount = JSON.parse(FIREBASE_SERVICE_ACCOUNT);
+    } catch (err) {
+      console.error("HATA: FIREBASE_SERVICE_ACCOUNT geçerli bir JSON değil.", err);
+      process.exit(1);
+    }
+
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+      projectId: serviceAccount.project_id || firebaseConfig.projectId,
+      storageBucket: firebaseConfig.storageBucket,
+    });
+  } else {
+    console.warn(
+      "UYARI: FIREBASE_SERVICE_ACCOUNT bulunamadı, proje kimliğiyle varsayılan başlatma deneniyor."
+    );
+    admin.initializeApp({
+      projectId: firebaseConfig.projectId,
+      storageBucket: firebaseConfig.storageBucket,
+    });
+  }
 }
 
 const db = admin.firestore();
@@ -60,7 +78,7 @@ const envVerifiedChannels = new Set(
 // 3. Gemini AI Başlatma (NdiviAI)
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
 
-// İsteğe bağlı YouTube OAuth istemcisi (ileri adım gerçek yayın/sahiplik için)
+// İsteğe bağlı YouTube OAuth istemcisi
 const oauth2Client =
   YOUTUBE_CLIENT_ID && YOUTUBE_CLIENT_SECRET
     ? new google.auth.OAuth2(
@@ -82,6 +100,7 @@ async function getOrCreateUserUsage(userId) {
   if (!snap.exists) {
     const initialData = {
       userId: docId,
+      projectId: firebaseConfig.projectId,
       step: "AWAITING_CHANNEL_VERIFY",
       activeChannelId: null,
       commentsSent: 0,
@@ -105,12 +124,11 @@ async function updateUserUsage(userId, patch) {
   );
 }
 
-// Kanal doğrulama kontrolü (env listesi veya Firestore'da kayıtlı onaylı kanal)
+// Kanal doğrulama kontrolü
 async function verifyChannelOwnership(channelId, telegramUserId) {
   const cleanId = channelId.trim();
   if (!cleanId) return false;
 
-  // YouTube kanal ID format kontrolü (genellikle UC ile başlar) veya önceden doğrulanmış kayıt
   const existingDoc = await verifiedChannelsCol.doc(cleanId).get();
   if (existingDoc.exists) {
     const data = existingDoc.data();
@@ -176,7 +194,7 @@ bot.command("verify", async (ctx) => {
   await ctx.reply("Doğrulamak istediğin YouTube Kanal ID'sini yaz:");
 });
 
-// /status komutu (kalıcı Firestore durumunu gösterir)
+// /status komutu
 bot.command("status", async (ctx) => {
   const usage = await getOrCreateUserUsage(ctx.from.id);
   const remaining = Math.max(0, MAX_COMMENTS - (usage.commentsSent || 0));
@@ -190,7 +208,7 @@ bot.command("status", async (ctx) => {
   );
 });
 
-// /reset komutu (aktif oturum adımını sıfırlar; yorum sayacı Firestore'da korunur)
+// /reset komutu
 bot.command("reset", async (ctx) => {
   const userId = ctx.from.id;
   await updateUserUsage(userId, {
@@ -203,7 +221,7 @@ bot.command("reset", async (ctx) => {
   );
 });
 
-// /auth komutu (OAuth tanımlıysa yetkilendirme URL'si üretir)
+// /auth komutu
 bot.command("auth", async (ctx) => {
   if (!oauth2Client) {
     return ctx.reply(
@@ -277,7 +295,6 @@ bot.on("text", async (ctx) => {
     const nextCount = currentSent + 1;
     const commentText = await generateNdiviComment(text, nextCount);
 
-    // Sayacı Firestore'da kalıcı olarak güncelle
     await updateUserUsage(userId, {
       commentsSent: nextCount,
       lastTopic: text,
@@ -297,7 +314,7 @@ bot.on("text", async (ctx) => {
   }
 });
 
-// 5. Render için hafif HTTP health-check sunucusu
+// 5. Render için HTTP health-check sunucusu
 const app = express();
 app.get("/", (_req, res) => {
   res.status(200).send("NdiviAI Telegram Bot aktif.");
