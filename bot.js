@@ -264,6 +264,7 @@ async function getVideoDetails(publicYouTube, videoId) {
   };
 }
 
+// NdiviAI ile yorum üretimi ve sonuna *Free Trial* etiketi ekleme
 async function generateNdiviComment(videoTitle, commentNumber) {
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL,
@@ -275,7 +276,9 @@ async function generateNdiviComment(videoTitle, commentNumber) {
     },
   });
 
-  return response.text?.trim() || "Emeğine sağlık, gayet güzel bir video olmuş.";
+  const baseComment =
+    response.text?.trim() || "Emeğine sağlık, gayet güzel bir video olmuş.";
+  return `${baseComment}\n\n*Free Trial*`;
 }
 
 bot.start(async (ctx) => {
@@ -318,7 +321,7 @@ bot.command("refresh", async (ctx) => {
   await ctx.reply(
     `🔄 Yenileme tamamlandı!\n` +
       `${botTokenStatus}\n\n` +
-      `Kanal adımın sıfırlandı. Yeni kanal linki, @handle veya Kanal ID gönderebilirsin.`
+      `Yorum hakların veritabanında korundu. Yeni kanal linki, @handle veya Kanal ID gönderebilirsin.`
   );
 });
 
