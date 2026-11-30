@@ -5,6 +5,7 @@ import admin from "firebase-admin";
 import { google } from "googleapis";
 
 const MAX_COMMENTS = 2;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
 const firebaseConfig = {
   apiKey: "AIzaSyBQ-RhtWFKdwoSPqmMUopDWS7HlepA-Gd4",
@@ -96,6 +97,23 @@ function parseChannelInput(rawInput) {
   }
 
   return null;
+}
+
+function formatErrorReason(err) {
+  const nestedError = err?.response?.data?.error;
+  if (nestedError?.message) {
+    const reason = nestedError?.errors?.[0]?.reason;
+    return reason ? `${nestedError.message} (${reason})` : nestedError.message;
+  }
+
+  const rawMsg = err?.message || "Bilinmeyen hata";
+  try {
+    const parsed = JSON.parse(rawMsg);
+    if (parsed?.error?.message) return parsed.error.message;
+  } catch {
+    // JSON değilse düz metin olarak devam et
+  }
+  return rawMsg;
 }
 
 // Kalıcı NdiviAI Bot Hesabı OAuth istemcisini yükler (hesap kaydı korunur)
@@ -247,9 +265,10 @@ async function getVideoDetails(publicYouTube, videoId) {
   };
 }
 
+// NdiviAI ile yorum üretimi (gemini-3.8-flash)
 async function generateNdiviComment(videoTitle, commentNumber) {
   const response = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
+    model: GEMINI_MODEL,
     contents: `Video Başlığı: "${videoTitle}". Bu video için ${commentNumber}. kısa, doğal ve samimi Türkçe YouTube yorumunu yaz.`,
     config: {
       systemInstruction:
@@ -276,7 +295,6 @@ bot.start(async (ctx) => {
   );
 });
 
-// /refresh komutu: Bot hesabını silmeden token'ı yeniler ve kullanıcının kanal seçim adımını tazeler
 bot.command("refresh", async (ctx) => {
   const userId = ctx.from.id;
   await ctx.sendChatAction("typing");
@@ -288,7 +306,7 @@ bot.command("refresh", async (ctx) => {
       botTokenStatus = `✅ Bot hesabı (${refreshedBot.botChannelTitle}) korundu ve token yenilendi.`;
     }
   } catch (err) {
-    const errMsg = err?.response?.data?.error_description || err?.message || "Token yenilenemedi";
+    const errMsg = formatErrorReason(err);
     botTokenStatus = `⚠️ Bot hesabı korundu ama token yenilenemedi: ${errMsg} (Gerekirse /bot_auth ile tekrar bağla).`;
   }
 
@@ -340,6 +358,7 @@ bot.command("status", async (ctx) => {
 
   await ctx.reply(
     `📊 NdiviAI Durum:\n` +
+      `• Model: ${GEMINI_MODEL}\n` +
       `• Kanalın: ${usage.activeChannelTitle || "Tanımlanmadı"} (${usage.activeChannelId || "-"})\n` +
       `• Bot Hesabı: ${botAcc ? `${botAcc.botChannelTitle} (Kalıcı Bağlı ✅)` : "Bağlı değil ❌ (/bot_auth)"}\n` +
       `• Kullanılan Yorum: ${usage.commentsSent || 0}/${MAX_COMMENTS} (Kalan: ${remaining})`
@@ -486,11 +505,7 @@ bot.on("text", async (ctx) => {
         `Kalan yorum hakkın: ${remaining}`
     );
   } catch (err) {
-    const apiReason =
-      err?.response?.data?.error?.errors?.[0]?.reason ||
-      err?.response?.data?.error?.message ||
-      err?.message ||
-      "Bilinmeyen hata";
+    const apiReason = formatErrorReason(err);
     console.error("Yorum gönderme hatası:", err?.response?.data || err);
     await ctx.reply(
       `❌ Yorum gönderilemedi.\nSebep: ${apiReason}\n` +
