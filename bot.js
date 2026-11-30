@@ -64,7 +64,6 @@ function createOAuthClient() {
 const baseOAuthClient = createOAuthClient();
 const bot = new Telegraf(BOT_TOKEN);
 
-// Video linkinden veya ID'den 11 karakterlik Video ID çıkarır
 function extractVideoId(input) {
   const trimmed = input.trim();
   if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
@@ -75,16 +74,13 @@ function extractVideoId(input) {
   return match?.[1] || null;
 }
 
-// Kullanıcının girdiği kanal linki / @handle / UC... ID bilgisini ayrıştırır
 function parseChannelInput(rawInput) {
   const input = rawInput.trim();
 
-  // Doğrudan UC... kanal ID
   if (/^UC[a-zA-Z0-9_-]{20,}$/.test(input)) {
     return { type: "id", value: input };
   }
 
-  // URL içinden /channel/UC... veya /@handle yakalama
   const channelIdMatch = input.match(/youtube\.com\/channel\/(UC[a-zA-Z0-9_-]{20,})/i);
   if (channelIdMatch?.[1]) {
     return { type: "id", value: channelIdMatch[1] };
@@ -95,7 +91,6 @@ function parseChannelInput(rawInput) {
     return { type: "handle", value: `@${handleUrlMatch[1]}` };
   }
 
-  // Doğrudan @handle
   if (/^@[a-zA-Z0-9._-]+$/.test(input)) {
     return { type: "handle", value: input };
   }
@@ -103,9 +98,10 @@ function parseChannelInput(rawInput) {
   return null;
 }
 
-// Kalıcı NdiviAI Bot Hesabı OAuth istemcisi (Firestore + opsiyonel ENV refresh_token)
-async function getBotYouTubeClient() {
-  const doc = await systemConfigCol.doc("bot_account").get();
+// Kalıcı NdiviAI Bot Hesabı OAuth istemcisini yükler (hesap kaydı korunur)
+async function getBotYouTubeClient(forceRefresh = false) {
+  const docRef = systemConfigCol.doc("bot_account");
+  const doc = await docRef.get();
   const savedData = doc.exists ? doc.data() : null;
 
   let tokens = savedData?.tokens || null;
@@ -119,9 +115,13 @@ async function getBotYouTubeClient() {
   client.setCredentials(tokens);
 
   client.on("tokens", async (newTokens) => {
-    const mergedTokens = { ...tokens, ...newTokens };
+    const mergedTokens = {
+      ...(tokens || {}),
+      ...newTokens,
+      refresh_token: newTokens.refresh_token || tokens?.refresh_token || null,
+    };
     tokens = mergedTokens;
-    await systemConfigCol.doc("bot_account").set(
+    await docRef.set(
       {
         tokens: mergedTokens,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -130,14 +130,33 @@ async function getBotYouTubeClient() {
     );
   });
 
+  if (forceRefresh) {
+    const { credentials } = await client.refreshAccessToken();
+    const mergedTokens = {
+      ...(tokens || {}),
+      ...credentials,
+      refresh_token: credentials.refresh_token || tokens?.refresh_token || null,
+    };
+    tokens = mergedTokens;
+    client.setCredentials(mergedTokens);
+
+    await docRef.set(
+      {
+        tokens: mergedTokens,
+        lastRefreshedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
   return {
+    oauthClient: client,
     youtube: google.youtube({ version: "v3", auth: client }),
     botChannelId: savedData?.channelId || null,
     botChannelTitle: savedData?.channelTitle || "NdiviAI",
   };
 }
 
-// Genel YouTube okuma istemcisi (önce bot hesabı, yoksa YOUTUBE_API_KEY)
 function getPublicYouTubeClient(botAccount) {
   if (botAccount?.youtube) return botAccount.youtube;
   if (YOUTUBE_API_KEY) {
@@ -146,7 +165,6 @@ function getPublicYouTubeClient(botAccount) {
   return null;
 }
 
-// @handle veya kanal ID üzerinden YouTube kanal bilgilerini getirir
 async function resolveYouTubeChannel(publicYouTube, parsedInput) {
   if (!publicYouTube || !parsedInput) return null;
 
@@ -258,8 +276,23 @@ bot.start(async (ctx) => {
   );
 });
 
-bot.command("channel", async (ctx) => {
-  await updateUserUsage(ctx.from.id, {
+// /refresh komutu: Bot hesabını silmeden token'ı yeniler ve kullanıcının kanal seçim adımını tazeler
+bot.command("refresh", async (ctx) => {
+  const userId = ctx.from.id;
+  await ctx.sendChatAction("typing");
+
+  let botTokenStatus = "Bot hesabı henüz bağlanmamış (/bot_auth).";
+  try {
+    const refreshedBot = await getBotYouTubeClient(true);
+    if (refreshedBot) {
+      botTokenStatus = `✅ Bot hesabı (${refreshedBot.botChannelTitle}) korundu ve token yenilendi.`;
+    }
+  } catch (err) {
+    const errMsg = err?.response?.data?.error_description || err?.message || "Token yenilenemedi";
+    botTokenStatus = `⚠️ Bot hesabı korundu ama token yenilenemedi: ${errMsg} (Gerekirse /bot_auth ile tekrar bağla).`;
+  }
+
+  await updateUserUsage(userId, {
     step: "AWAITING_CHANNEL_INPUT",
     activeChannelId: null,
     activeChannelTitle: null,
@@ -267,11 +300,12 @@ bot.command("channel", async (ctx) => {
   });
 
   await ctx.reply(
-    "Tanımlamak istediğin YouTube kanalının linkini, @handle adresini veya UC... Kanal ID'sini yaz:"
+    `🔄 Yenileme tamamlandı!\n` +
+      `${botTokenStatus}\n\n` +
+      `Kanal adımın sıfırlandı. Yeni kanal linki, @handle veya Kanal ID gönderebilirsin.`
   );
 });
 
-// Yalnızca NdiviAI bot hesabını bağlamak için yönetici komutu
 bot.command("bot_auth", async (ctx) => {
   if (ADMIN_TELEGRAM_ID && String(ctx.from.id) !== String(ADMIN_TELEGRAM_ID)) {
     return ctx.reply("Bu komut yalnızca bot yöneticisi içindir.");
@@ -301,7 +335,7 @@ bot.command("bot_auth", async (ctx) => {
 
 bot.command("status", async (ctx) => {
   const usage = await getOrCreateUserUsage(ctx.from.id);
-  const botAcc = await getBotYouTubeClient();
+  const botAcc = await getBotYouTubeClient(false);
   const remaining = Math.max(0, MAX_COMMENTS - (usage.commentsSent || 0));
 
   await ctx.reply(
@@ -318,7 +352,7 @@ bot.on("text", async (ctx) => {
   if (!text || text.startsWith("/")) return;
 
   const usage = await getOrCreateUserUsage(userId);
-  const botAccount = await getBotYouTubeClient();
+  const botAccount = await getBotYouTubeClient(false);
   const publicYouTube = getPublicYouTubeClient(botAccount);
 
   if (!publicYouTube) {
@@ -327,7 +361,6 @@ bot.on("text", async (ctx) => {
     );
   }
 
-  // 1. ADIM: Test users gerektirmeden kanal linki / @handle / ID ile kanal doğrulama
   if (usage.step === "AWAITING_CHANNEL_INPUT" || !usage.activeChannelId) {
     const parsed = parseChannelInput(text);
     if (!parsed) {
@@ -384,7 +417,6 @@ bot.on("text", async (ctx) => {
     }
   }
 
-  // 2. ADIM: Maksimum 2 yorum sınırı kontrolü
   const currentSent = usage.commentsSent || 0;
   if (currentSent >= MAX_COMMENTS) {
     return ctx.reply(
@@ -398,7 +430,6 @@ bot.on("text", async (ctx) => {
     );
   }
 
-  // 3. ADIM: Video linkini al, kanal sahipliğini kontrol et ve yorumu NdiviAI hesabıyla at
   const videoId = extractVideoId(text);
   if (!videoId) {
     return ctx.reply(
@@ -414,7 +445,6 @@ bot.on("text", async (ctx) => {
       return ctx.reply("❌ Video bulunamadı veya gizli. Linki kontrol edip tekrar dene.");
     }
 
-    // Videonun gerçekten tanımlanan kanala ait olduğunu doğrula
     if (videoInfo.channelId !== usage.activeChannelId) {
       return ctx.reply(
         `❌ Bu video tanımladığın kanala ait değil!\n` +
@@ -456,14 +486,20 @@ bot.on("text", async (ctx) => {
         `Kalan yorum hakkın: ${remaining}`
     );
   } catch (err) {
+    const apiReason =
+      err?.response?.data?.error?.errors?.[0]?.reason ||
+      err?.response?.data?.error?.message ||
+      err?.message ||
+      "Bilinmeyen hata";
     console.error("Yorum gönderme hatası:", err?.response?.data || err);
     await ctx.reply(
-      "❌ Yorum gönderilemedi. Videonun yorumlara açık olduğundan ve bot hesabının aktif olduğundan emin ol."
+      `❌ Yorum gönderilemedi.\nSebep: ${apiReason}\n` +
+        `İstersen /refresh yazıp token'ı yenileyebilirsin.`
     );
   }
 });
 
-// Express Sunucusu (Health Check + Sadece Bot Hesabı için OAuth Callback)
+// Express Sunucusu
 const app = express();
 
 app.get("/", (_req, res) => {
@@ -508,7 +544,6 @@ app.get("/oauth2callback", async (req, res) => {
     const channelTitle = channel.snippet?.title || channelId;
 
     if (mode === "bot_setup") {
-      // Mevcut refresh_token varsa koru (Google ikinci izinlerde refresh_token göndermeyebilir)
       const existingDoc = await systemConfigCol.doc("bot_account").get();
       const existingTokens = existingDoc.exists ? existingDoc.data()?.tokens : null;
 
