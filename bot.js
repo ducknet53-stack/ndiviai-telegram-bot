@@ -5,7 +5,7 @@ import admin from "firebase-admin";
 import { google } from "googleapis";
 
 const MAX_COMMENTS = 2;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
 
 const firebaseConfig = {
   apiKey: "AIzaSyBQ-RhtWFKdwoSPqmMUopDWS7HlepA-Gd4",
@@ -111,12 +111,11 @@ function formatErrorReason(err) {
     const parsed = JSON.parse(rawMsg);
     if (parsed?.error?.message) return parsed.error.message;
   } catch {
-    // JSON değilse düz metin olarak devam et
+    // düz metin
   }
   return rawMsg;
 }
 
-// Kalıcı NdiviAI Bot Hesabı OAuth istemcisini yükler (hesap kaydı korunur)
 async function getBotYouTubeClient(forceRefresh = false) {
   const docRef = systemConfigCol.doc("bot_account");
   const doc = await docRef.get();
@@ -265,7 +264,6 @@ async function getVideoDetails(publicYouTube, videoId) {
   };
 }
 
-// NdiviAI ile yorum üretimi (gemini-3.8-flash)
 async function generateNdiviComment(videoTitle, commentNumber) {
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL,
@@ -514,7 +512,24 @@ bot.on("text", async (ctx) => {
   }
 });
 
-// Express Sunucusu
+async function launchBotWithRetry() {
+  try {
+    await bot.telegram.deleteWebhook({ drop_pending_updates: false });
+    await bot.launch();
+    console.log("NdiviAI Telegram botu başlatıldı.");
+  } catch (err) {
+    const isConflict =
+      err?.response?.error_code === 409 ||
+      String(err?.message || "").includes("409");
+    console.error("Bot başlatma hatası:", err?.message || err);
+
+    if (isConflict) {
+      console.warn("409 Conflict algılandı, 5 saniye sonra tekrar denenecek...");
+      setTimeout(launchBotWithRetry, 5000);
+    }
+  }
+}
+
 const app = express();
 
 app.get("/", (_req, res) => {
@@ -601,10 +616,8 @@ app.get("/oauth2callback", async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`HTTP sunucusu ${PORT} portunda çalışıyor.`);
+  launchBotWithRetry();
 });
-
-bot.launch();
-console.log("NdiviAI Telegram botu başlatıldı.");
 
 process.once("SIGINT", () => bot.stop("SIGINT"));
 process.once("SIGTERM", () => bot.stop("SIGTERM"));
